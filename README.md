@@ -84,7 +84,7 @@ FastAPI 서버도 함께 실행해야 합니다.
 
 ```bash
 cd ../FastAPI
-uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+./run.sh
 ```
 
 현재 사용하는 API:
