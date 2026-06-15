@@ -103,6 +103,9 @@ function KioskApp() {
   const completingPurchaseRef = useRef(null);
   const submittingOrderRef = useRef(false);
   const startingVoiceOrderRef = useRef(false);
+  // 같은 장바구니에 대한 재전송이 ROS 작업을 중복 발사하지 않도록 주문 단위
+  // 멱등 키(request_id)와 페이로드를 캐시한다. 장바구니가 바뀌면 자동으로 새로 발급된다.
+  const cartSubmissionRef = useRef({ key: null, requestId: null, items: null });
 
   const loadProductsFromApi = useCallback(async () => {
     const apiProducts = await fetchProducts();
@@ -219,6 +222,27 @@ function KioskApp() {
         }));
       }),
     [getProductById, state.cart],
+  );
+
+  // 현재 장바구니에 대한 멱등 요청을 만든다. 동일 장바구니를 다시 제출하면
+  // 같은 request_id와 같은 item uuid를 재사용하므로, 백엔드가 중복 POST를 확실히
+  // 걸러내고 ROS /vlm_request가 한 번만 발사된다.
+  const buildCartQueueRequest = useCallback(
+    () => {
+      const cartKey = JSON.stringify(
+        state.cart.map(item => [item.productId, item.option, item.quantity]),
+      );
+      const cached = cartSubmissionRef.current;
+      if (cached.key === cartKey && cached.requestId && cached.items) {
+        return { requestId: cached.requestId, items: cached.items };
+      }
+
+      const requestId = createCartItemUuid();
+      const items = buildCartQueueItems();
+      cartSubmissionRef.current = { key: cartKey, requestId, items };
+      return { requestId, items };
+    },
+    [state.cart, buildCartQueueItems],
   );
 
   const buildPurchaseRecord = useCallback(
@@ -431,7 +455,7 @@ function KioskApp() {
       await loadProductsFromApi();
       await validatePurchase({ items: buildPurchaseItems() });
 
-      const response = await submitCartQueue(buildCartQueueItems());
+      const response = await submitCartQueue(buildCartQueueRequest());
       const job = response.job;
 
       setState(current => ({

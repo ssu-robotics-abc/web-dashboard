@@ -61,10 +61,10 @@ export function createCartQueueSocket() {
   return new WebSocket(toWebSocketUrl(joinUrl(API_V1_BASE_URL, '/cart/ws')));
 }
 
-export function submitCartQueue(items) {
+export function submitCartQueue({ requestId, items }) {
   return request(API_V1_BASE_URL, '/cart', {
     method: 'POST',
-    body: JSON.stringify(items),
+    body: JSON.stringify({ request_id: requestId, items }),
   });
 }
 
