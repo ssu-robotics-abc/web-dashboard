@@ -1,12 +1,12 @@
-const LOCAL_API_V1_BASE_URL = import.meta.env.VITE_LOCAL_API_V1_BASE_URL ?? 'http://127.0.0.1:8000/api/v1';
-const PRODUCTION_API_V1_BASE_URL = import.meta.env.VITE_PRODUCTION_API_V1_BASE_URL ?? 'https://api-ssu-abc.ssammwu.info/api/v1';
+const LOCAL_API_V1_BASE_URL = import.meta.env.VITE_LOCAL_API_V1_BASE_URL || 'http://127.0.0.1:8000/api/v1';
+const PRODUCTION_API_V1_BASE_URL = import.meta.env.VITE_PRODUCTION_API_V1_BASE_URL || 'https://ssu-abc-store-api.ssammwu.info/api/v1';
 
 const DEFAULT_API_V1_BASE_URL = import.meta.env.DEV
   ? LOCAL_API_V1_BASE_URL
   : PRODUCTION_API_V1_BASE_URL;
 
-const API_V1_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? DEFAULT_API_V1_BASE_URL;
-const API_V2_BASE_URL = import.meta.env.VITE_API_V2_BASE_URL ?? API_V1_BASE_URL.replace(/\/api\/v1\/?$/, '/api/v2');
+const API_V1_BASE_URL = import.meta.env.VITE_API_BASE_URL || DEFAULT_API_V1_BASE_URL;
+const API_V2_BASE_URL = import.meta.env.VITE_API_V2_BASE_URL || API_V1_BASE_URL.replace(/\/api\/v1\/?$/, '/api/v2');
 
 function joinUrl(baseUrl, path) {
   return `${baseUrl.replace(/\/$/, '')}${path}`;
@@ -46,12 +46,26 @@ export function updateProductStock(productId, stock) {
   });
 }
 
+export function createProduct(product) {
+  return request(API_V2_BASE_URL, '/products', {
+    method: 'POST',
+    body: JSON.stringify(product),
+  });
+}
+
 export function fetchCartQueue() {
   return request(API_V1_BASE_URL, '/cart');
 }
 
 export function createCartQueueSocket() {
   return new WebSocket(toWebSocketUrl(joinUrl(API_V1_BASE_URL, '/cart/ws')));
+}
+
+export function submitCartQueue(items) {
+  return request(API_V1_BASE_URL, '/cart', {
+    method: 'POST',
+    body: JSON.stringify(items),
+  });
 }
 
 export function validatePurchase({ items }) {

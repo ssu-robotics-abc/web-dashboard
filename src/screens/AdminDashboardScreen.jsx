@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { enrichProduct } from '../data/products.js';
 import { createCartQueueSocket, fetchCartQueue, fetchProducts, updateProductStock } from '../api/kioskApi.js';
+import MockQrCode from '../components/MockQrCode.jsx';
 
 const REFRESH_INTERVAL_MS = 3000;
 const LOW_STOCK_THRESHOLD = 5;
@@ -145,24 +146,62 @@ function StockBar({ product, maxStock, stockValue, isDirty, isSaving, onChange, 
 
 function QueueJobRow({ job, productLookup }) {
   const items = job.items ?? [];
-  const itemSummary = items
-    .map(item => {
-      const product = productLookup.get(String(item.id));
-      return `${product?.displayName ?? item.id} ${item.amount}개`;
-    })
-    .join(', ');
+  const isCompleted = items.length > 0 && items.every(item => item.correct !== null && item.correct !== undefined);
+  const statusLabel = isCompleted ? '처리 완료' : '처리중';
 
   return (
-    <li className="admin-queue-row">
-      <div className="admin-order-main">
-        <strong>{job.job_id}</strong>
-        <span>{itemSummary || '작업 품목 없음'}</span>
+    <li className={'admin-queue-row robot-queue-row ' + (isCompleted ? 'completed' : 'processing')}>
+      <div className="robot-queue-head">
+        <div className="admin-order-main">
+          <strong>{job.job_id}</strong>
+          <span>{isCompleted ? '모든 품목 처리가 끝났습니다.' : '로봇이 주문을 처리중입니다.'}</span>
+        </div>
+        <div className="admin-order-meta">
+          <b>{job.total_item_count ?? 0}개</b>
+          <small>{formatTime(job.created_at)}</small>
+        </div>
+        <em>{statusLabel}</em>
       </div>
-      <div className="admin-order-meta">
-        <b>{job.total_item_count ?? 0}개</b>
-        <small>{formatTime(job.created_at)}</small>
-      </div>
-      <em>{job.status === 'queued' ? '대기' : job.status}</em>
+
+      <ul className="robot-item-list" aria-label={job.job_id + ' 로봇 처리 품목'}>
+        {items.map(item => {
+          const product = productLookup.get(String(item.id));
+          const itemState = item.correct === true ? 'success' : item.correct === false ? 'failed' : 'pending';
+          const itemStateLabel = {
+            success: '성공',
+            failed: '실패',
+            pending: '대기',
+          }[itemState];
+
+          return (
+            <li className={'robot-item ' + itemState} key={item.uuid}>
+              <div className="robot-item-thumb-wrap">
+                {product?.imageUrl ? (
+                  <img className="robot-item-thumb" src={product.imageUrl} alt={product.displayName} />
+                ) : (
+                  <div className="robot-item-thumb placeholder">{(product?.displayName ?? item.id).slice(0, 1)}</div>
+                )}
+              </div>
+              <div className="robot-item-copy">
+                <strong>{product?.displayName ?? item.id}</strong>
+                <span>{item.amount ?? 1}개 · {item.uuid}</span>
+              </div>
+              <em>{itemStateLabel}</em>
+            </li>
+          );
+        })}
+        {items.length === 0 && <li className="admin-empty">작업 품목 없음</li>}
+      </ul>
+
+      {isCompleted && (
+        <div className="robot-payment-qr">
+          <div>
+            <strong>결제 QR</strong>
+            <span>작업 확인이 끝났습니다.</span>
+          </div>
+          <MockQrCode value={`cart:${job.job_id}`} label={job.job_id + ' payment qr code'} />
+        </div>
+      )}
     </li>
   );
 }
@@ -190,7 +229,7 @@ function OrderRow({ order }) {
   );
 }
 
-export default function AdminDashboardScreen() {
+function AdminDashboardScreen() {
   const [products, setProducts] = useState([]);
   const [orders, setOrders] = useState(readMockOrders);
   const [cartQueueJobs, setCartQueueJobs] = useState([]);
@@ -239,6 +278,7 @@ export default function AdminDashboardScreen() {
     let ignore = false;
     let socket = null;
     let reconnectTimer = null;
+    let heartbeatTimer = null;
 
     async function loadInitialQueue() {
       try {
@@ -258,6 +298,10 @@ export default function AdminDashboardScreen() {
         if (ignore) return;
         setQueueConnectionStatus('connected');
         setQueueError(null);
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = window.setInterval(() => {
+          if (socket?.readyState === WebSocket.OPEN) socket.send('ping');
+        }, 15000);
       });
 
       socket.addEventListener('message', event => {
@@ -281,6 +325,8 @@ export default function AdminDashboardScreen() {
       });
 
       socket.addEventListener('close', () => {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
         if (ignore) return;
         setQueueConnectionStatus('disconnected');
         reconnectTimer = window.setTimeout(connectQueueSocket, QUEUE_RECONNECT_DELAY_MS);
@@ -293,6 +339,7 @@ export default function AdminDashboardScreen() {
     return () => {
       ignore = true;
       window.clearTimeout(reconnectTimer);
+      window.clearInterval(heartbeatTimer);
       if (socket) socket.close();
     };
   }, []);
@@ -396,6 +443,7 @@ export default function AdminDashboardScreen() {
         </a>
         <nav className="admin-nav" aria-label="어드민 메뉴">
           <a className="active" href="/admin">대시보드</a>
+          <a href="/admin/products/new">상품 추가</a>
           <a href="/m0609">M0609</a>
           <a href="/">키오스크</a>
         </nav>
@@ -512,3 +560,6 @@ export default function AdminDashboardScreen() {
     </main>
   );
 }
+
+export { AdminDashboardScreen };
+export default AdminDashboardScreen;

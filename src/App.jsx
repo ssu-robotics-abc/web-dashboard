@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { enrichProduct } from './data/products.js';
-import { fetchProducts, startVoiceOrder as requestStartVoiceOrder, submitPurchase, validatePurchase } from './api/kioskApi.js';
+import { createCartQueueSocket, fetchProducts, startVoiceOrder as requestStartVoiceOrder, submitCartQueue, submitPurchase, validatePurchase } from './api/kioskApi.js';
 import OrderModeScreen from './screens/OrderModeScreen.jsx';
 import WelcomeScreen from './screens/WelcomeScreen.jsx';
 import MenuScreen from './screens/MenuScreen.jsx';
@@ -11,6 +11,7 @@ import QrPaymentScreen from './screens/QrPaymentScreen.jsx';
 import CompleteScreen from './screens/CompleteScreen.jsx';
 import MockPurchaseScreen from './screens/MockPurchaseScreen.jsx';
 import AdminDashboardScreen from './screens/AdminDashboardScreen.jsx';
+import AdminProductCreateScreen from './screens/AdminProductCreateScreen.jsx';
 import M0609Screen from './screens/M0609Screen.jsx';
 
 const QR_PAYMENT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -24,6 +25,8 @@ const initialOrder = {
   cart: [],
   paymentMethod: null,
   pendingPurchaseId: null,
+  robotQueueJob: null,
+  voiceOrderStartedAt: null,
   orderNumber: null,
   purchaseId: null,
 };
@@ -35,6 +38,16 @@ function getMockPurchaseIdFromPath() {
 
 function createPendingPurchaseId() {
   return `qr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createCartItemUuid() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `cart-item-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isRobotQueueJobCompleted(job) {
+  const items = job?.items ?? [];
+  return items.length > 0 && items.every(item => item.correct !== null && item.correct !== undefined);
 }
 
 function getCartProductQuantity(cart, productId) {
@@ -70,7 +83,9 @@ function markMockPurchaseFailed(purchaseId, reason = 'QR 결제 시간이 만료
 export default function App() {
   const pathname = window.location.pathname;
   const isAdminRoute = pathname === '/admin' || pathname === '/admin/';
+  const isAdminProductCreateRoute = pathname === '/admin/products/new' || pathname === '/admin/products/new/';
   const isM0609Route = pathname === '/m0609' || pathname === '/m0609/';
+  if (isAdminProductCreateRoute) return <AdminProductCreateScreen />;
   if (isAdminRoute) return <AdminDashboardScreen />;
   if (isM0609Route) return <M0609Screen />;
   return <KioskApp />;
@@ -86,6 +101,8 @@ function KioskApp() {
   const [isStartingVoiceOrder, setIsStartingVoiceOrder] = useState(false);
   const [voiceOrderError, setVoiceOrderError] = useState(null);
   const completingPurchaseRef = useRef(null);
+  const submittingOrderRef = useRef(false);
+  const startingVoiceOrderRef = useRef(false);
 
   const loadProductsFromApi = useCallback(async () => {
     const apiProducts = await fetchProducts();
@@ -123,6 +140,16 @@ function KioskApp() {
     [products],
   );
 
+  const getProductByQueueItem = useCallback(
+    item => products.find(product => (
+      [product.id, product.name, product.displayName, product.barcodeData]
+        .filter(Boolean)
+        .map(String)
+        .includes(String(item?.id))
+    )),
+    [products],
+  );
+
   const cartCount = useMemo(
     () => state.cart.reduce((sum, item) => sum + item.quantity, 0),
     [state.cart],
@@ -136,38 +163,106 @@ function KioskApp() {
     [getProductById, state.cart],
   );
 
+  const robotQueueTotal = useMemo(
+    () => (state.robotQueueJob?.items ?? []).reduce((sum, item) => {
+      const product = getProductByQueueItem(item);
+      return sum + (product?.price ?? 0) * (item.amount ?? 1);
+    }, 0),
+    [getProductByQueueItem, state.robotQueueJob],
+  );
+
+  const robotQueuePayableTotal = useMemo(
+    () => (state.robotQueueJob?.items ?? [])
+      .filter(item => item.correct === true)
+      .reduce((sum, item) => {
+        const product = getProductByQueueItem(item);
+        return sum + (product?.price ?? 0) * (item.amount ?? 1);
+      }, 0),
+    [getProductByQueueItem, state.robotQueueJob],
+  );
+
+  const orderTotal = state.robotQueueJob && isRobotQueueJobCompleted(state.robotQueueJob)
+    ? robotQueuePayableTotal
+    : cartTotal || robotQueueTotal;
+
   const buildPurchaseItems = useCallback(
-    () => state.cart.reduce((acc, item) => {
-      const product = getProductById(item.productId);
-      if (product) acc[product.name] = (acc[product.name] ?? 0) + item.quantity;
-      return acc;
-    }, {}),
+    () => {
+      if (state.robotQueueJob) {
+        return (state.robotQueueJob.items ?? [])
+          .filter(item => item.correct === true)
+          .reduce((acc, item) => {
+            const product = getProductByQueueItem(item);
+            const productName = product?.name ?? item.id;
+            if (productName) acc[productName] = (acc[productName] ?? 0) + (item.amount ?? 1);
+            return acc;
+          }, {});
+      }
+
+      return state.cart.reduce((acc, item) => {
+        const product = getProductById(item.productId);
+        if (product) acc[product.name] = (acc[product.name] ?? 0) + item.quantity;
+        return acc;
+      }, {});
+    },
+    [getProductById, getProductByQueueItem, state.cart, state.robotQueueJob],
+  );
+
+  const buildCartQueueItems = useCallback(
+    () => state.cart
+      .flatMap(item => {
+        const product = getProductById(item.productId);
+        if (!product) return [];
+        const barcodeId = product.barcodeData ?? product.name;
+        return Array.from({ length: item.quantity }, () => ({
+          uuid: createCartItemUuid(),
+          id: barcodeId,
+        }));
+      }),
     [getProductById, state.cart],
   );
 
   const buildPurchaseRecord = useCallback(
-    purchaseId => ({
-      purchaseId,
-      orderNumber: `A-${purchaseId}`,
-      total: cartTotal,
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + QR_PAYMENT_TIMEOUT_MS).toISOString(),
-      items: state.cart
-        .map(item => {
-          const product = getProductById(item.productId);
-          if (!product) return null;
-          return {
-            name: product.displayName,
-            option: item.option,
-            quantity: item.quantity,
-            price: product.price,
-            imageUrl: product.imageUrl,
-          };
-        })
-        .filter(Boolean),
-    }),
-    [cartTotal, getProductById, state.cart],
+    (purchaseId, sourceJob = state.robotQueueJob) => {
+      const sourceItems = sourceJob?.items ?? [];
+      const items = sourceItems.length > 0
+        ? sourceItems
+          .filter(item => item.correct === true)
+          .map(item => {
+            const product = getProductByQueueItem(item);
+            return {
+              name: product?.displayName ?? item.id,
+              option: '로봇 처리 성공',
+              quantity: item.amount ?? 1,
+              price: product?.price ?? 0,
+              imageUrl: product?.imageUrl,
+            };
+          })
+        : state.cart
+          .map(item => {
+            const product = getProductById(item.productId);
+            if (!product) return null;
+            return {
+              name: product.displayName,
+              option: item.option,
+              quantity: item.quantity,
+              price: product.price,
+              imageUrl: product.imageUrl,
+            };
+          })
+          .filter(Boolean);
+      const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+
+      return {
+        purchaseId,
+        orderNumber: `A-${purchaseId}`,
+        total,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + QR_PAYMENT_TIMEOUT_MS).toISOString(),
+        items,
+      };
+    },
+    [getProductById, getProductByQueueItem, state.cart, state.robotQueueJob],
   );
 
   const setScreen = screen => {
@@ -181,15 +276,29 @@ function KioskApp() {
   };
 
   const startVoiceOrder = async () => {
+    if (startingVoiceOrderRef.current) return;
+    startingVoiceOrderRef.current = true;
+
     try {
       setIsStartingVoiceOrder(true);
       setVoiceOrderError(null);
+      await loadProductsFromApi().catch(() => null);
       await requestStartVoiceOrder();
-      setScreen('welcome');
+      setApiError(null);
+      setState(current => ({
+        ...current,
+        screen: 'payment',
+        cart: [],
+        paymentMethod: null,
+        pendingPurchaseId: null,
+        robotQueueJob: null,
+        voiceOrderStartedAt: new Date().toISOString(),
+      }));
     } catch (error) {
       setVoiceOrderError(error.message);
     } finally {
       setIsStartingVoiceOrder(false);
+      startingVoiceOrderRef.current = false;
     }
   };
 
@@ -200,7 +309,7 @@ function KioskApp() {
       menu: 'welcome',
       detail: 'menu',
       cart: 'menu',
-      payment: 'cart',
+      payment: state.voiceOrderStartedAt ? 'modeSelect' : 'cart',
       qrPayment: 'payment',
       complete: 'welcome',
     }[state.screen];
@@ -292,35 +401,98 @@ function KioskApp() {
     });
   };
 
+  const openQrPaymentForRobotJob = useCallback((job) => {
+    const pendingPurchaseId = createPendingPurchaseId();
+    const purchaseRecord = buildPurchaseRecord(pendingPurchaseId, job);
+
+    try {
+      window.localStorage.setItem(`mock_purchase:${pendingPurchaseId}`, JSON.stringify(purchaseRecord));
+      window.localStorage.removeItem(`mock_purchase_paid:${pendingPurchaseId}`);
+    } catch {
+      // The QR page still opens, but same-browser payment sync may not work.
+    }
+
+    setState(current => ({
+      ...current,
+      screen: 'qrPayment',
+      paymentMethod: 'qr',
+      pendingPurchaseId,
+      robotQueueJob: job ?? current.robotQueueJob,
+    }));
+  }, [buildPurchaseRecord]);
+
   const startQrPayment = async () => {
+    if (submittingOrderRef.current || state.robotQueueJob || state.voiceOrderStartedAt || state.cart.length === 0) return;
+    submittingOrderRef.current = true;
+
     try {
       setIsSubmittingOrder(true);
       setApiError(null);
       await loadProductsFromApi();
       await validatePurchase({ items: buildPurchaseItems() });
 
-      const pendingPurchaseId = createPendingPurchaseId();
-      const purchaseRecord = buildPurchaseRecord(pendingPurchaseId);
-
-      try {
-        window.localStorage.setItem(`mock_purchase:${pendingPurchaseId}`, JSON.stringify(purchaseRecord));
-        window.localStorage.removeItem(`mock_purchase_paid:${pendingPurchaseId}`);
-      } catch {
-        // The QR page still opens, but same-browser payment sync may not work.
-      }
+      const response = await submitCartQueue(buildCartQueueItems());
+      const job = response.job;
 
       setState(current => ({
         ...current,
-        screen: 'qrPayment',
-        paymentMethod: 'qr',
-        pendingPurchaseId,
+        screen: 'payment',
+        paymentMethod: null,
+        pendingPurchaseId: null,
+        robotQueueJob: job,
+        voiceOrderStartedAt: null,
       }));
+
+      if (isRobotQueueJobCompleted(job)) openQrPaymentForRobotJob(job);
     } catch (error) {
       setApiError(error.message);
     } finally {
       setIsSubmittingOrder(false);
+      submittingOrderRef.current = false;
     }
   };
+
+  useEffect(() => {
+    const pendingJobId = state.robotQueueJob?.job_id;
+    const voiceOrderStartedAt = state.voiceOrderStartedAt;
+    if (mockPurchaseId || state.screen !== 'payment' || (!pendingJobId && !voiceOrderStartedAt)) return undefined;
+
+    let ignore = false;
+    const socket = createCartQueueSocket();
+    const heartbeatTimer = window.setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send('ping');
+    }, 15000);
+
+    socket.addEventListener('message', event => {
+      if (ignore) return;
+
+      try {
+        const payload = JSON.parse(event.data);
+        const jobs = Array.isArray(payload.jobs) ? payload.jobs : payload.job ? [payload.job] : [];
+        const nextJob = pendingJobId
+          ? jobs.find(job => job.job_id === pendingJobId)
+          : jobs
+            .filter(job => new Date(job.created_at).getTime() >= new Date(voiceOrderStartedAt).getTime() - 1000)
+            .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime())[0];
+        if (!nextJob) return;
+
+        setState(current => ({ ...current, robotQueueJob: nextJob, voiceOrderStartedAt: null }));
+        if (isRobotQueueJobCompleted(nextJob)) openQrPaymentForRobotJob(nextJob);
+      } catch {
+        setApiError('로봇 작업 상태를 해석할 수 없습니다.');
+      }
+    });
+
+    socket.addEventListener('error', () => {
+      if (!ignore) setApiError('로봇 작업 상태 연결에 문제가 있습니다.');
+    });
+
+    return () => {
+      ignore = true;
+      window.clearInterval(heartbeatTimer);
+      socket.close();
+    };
+  }, [mockPurchaseId, openQrPaymentForRobotJob, state.robotQueueJob?.job_id, state.screen, state.voiceOrderStartedAt]);
 
   const completeOrder = useCallback(async () => {
     const pendingPurchaseId = state.pendingPurchaseId;
@@ -432,7 +604,7 @@ function KioskApp() {
     setScreen,
     goBack,
     cartCount,
-    cartTotal,
+    cartTotal: orderTotal,
     products,
     getProductById,
     isLoadingProducts,
