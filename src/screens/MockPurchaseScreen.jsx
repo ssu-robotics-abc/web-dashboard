@@ -67,7 +67,7 @@ export default function MockPurchaseScreen({ purchaseId }) {
   const isExpired = isPurchaseExpired(purchase);
   const isPaid = purchase?.status === 'paid';
   const isFailed = purchase?.status === 'failed' || isExpired;
-  const total = purchase?.total ?? 12800;
+  const total = purchase?.total ?? 1200;
   const orderNumber = purchase?.orderNumber ?? `A-${purchaseId}`;
   const items = purchase?.items ?? [
     { name: '키오스크 주문', option: 'QR 결제', quantity: 1, price: total, icon: '🧾' },

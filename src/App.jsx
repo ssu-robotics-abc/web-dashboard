@@ -40,6 +40,11 @@ function createPendingPurchaseId() {
   return `qr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function createCartRequestId() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `cart-request-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function createCartItemUuid() {
   if (window.crypto?.randomUUID) return window.crypto.randomUUID();
   return `cart-item-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -103,6 +108,9 @@ function KioskApp() {
   const completingPurchaseRef = useRef(null);
   const submittingOrderRef = useRef(false);
   const startingVoiceOrderRef = useRef(false);
+  const openedQrJobIdRef = useRef(null);
+  const openQrPaymentForRobotJobRef = useRef(null);
+  const cartQueueWatchRef = useRef({ pendingJobId: null, voiceOrderStartedAt: null });
 
   const loadProductsFromApi = useCallback(async () => {
     const apiProducts = await fetchProducts();
@@ -222,7 +230,7 @@ function KioskApp() {
   );
 
   const buildPurchaseRecord = useCallback(
-    (purchaseId, sourceJob = state.robotQueueJob) => {
+    (purchaseId, sourceJob = null) => {
       const sourceItems = sourceJob?.items ?? [];
       const items = sourceItems.length > 0
         ? sourceItems
@@ -262,7 +270,7 @@ function KioskApp() {
         items,
       };
     },
-    [getProductById, getProductByQueueItem, state.cart, state.robotQueueJob],
+    [getProductById, getProductByQueueItem, state.cart],
   );
 
   const setScreen = screen => {
@@ -271,6 +279,7 @@ function KioskApp() {
   };
 
   const startKioskOrder = () => {
+    openedQrJobIdRef.current = null;
     setVoiceOrderError(null);
     setScreen('welcome');
   };
@@ -280,6 +289,7 @@ function KioskApp() {
     startingVoiceOrderRef.current = true;
 
     try {
+      openedQrJobIdRef.current = null;
       setIsStartingVoiceOrder(true);
       setVoiceOrderError(null);
       await loadProductsFromApi().catch(() => null);
@@ -402,6 +412,9 @@ function KioskApp() {
   };
 
   const openQrPaymentForRobotJob = useCallback((job) => {
+    if (job?.job_id && openedQrJobIdRef.current === job.job_id) return;
+    if (job?.job_id) openedQrJobIdRef.current = job.job_id;
+
     const pendingPurchaseId = createPendingPurchaseId();
     const purchaseRecord = buildPurchaseRecord(pendingPurchaseId, job);
 
@@ -426,12 +439,14 @@ function KioskApp() {
     submittingOrderRef.current = true;
 
     try {
+      openedQrJobIdRef.current = null;
       setIsSubmittingOrder(true);
       setApiError(null);
       await loadProductsFromApi();
       await validatePurchase({ items: buildPurchaseItems() });
 
-      const response = await submitCartQueue(buildCartQueueItems());
+      const requestId = createCartRequestId();
+      const response = await submitCartQueue({ requestId, items: buildCartQueueItems() });
       const job = response.job;
 
       setState(current => ({
@@ -453,9 +468,20 @@ function KioskApp() {
   };
 
   useEffect(() => {
-    const pendingJobId = state.robotQueueJob?.job_id;
-    const voiceOrderStartedAt = state.voiceOrderStartedAt;
-    if (mockPurchaseId || state.screen !== 'payment' || (!pendingJobId && !voiceOrderStartedAt)) return undefined;
+    openQrPaymentForRobotJobRef.current = openQrPaymentForRobotJob;
+  }, [openQrPaymentForRobotJob]);
+
+  useEffect(() => {
+    cartQueueWatchRef.current = {
+      pendingJobId: state.robotQueueJob?.job_id ?? null,
+      voiceOrderStartedAt: state.voiceOrderStartedAt ?? null,
+    };
+  }, [state.robotQueueJob?.job_id, state.voiceOrderStartedAt]);
+
+  const shouldWatchCartQueue = state.screen === 'payment' && Boolean(state.robotQueueJob?.job_id || state.voiceOrderStartedAt);
+
+  useEffect(() => {
+    if (mockPurchaseId || !shouldWatchCartQueue) return undefined;
 
     let ignore = false;
     const socket = createCartQueueSocket();
@@ -469,15 +495,16 @@ function KioskApp() {
       try {
         const payload = JSON.parse(event.data);
         const jobs = Array.isArray(payload.jobs) ? payload.jobs : payload.job ? [payload.job] : [];
+        const { pendingJobId, voiceOrderStartedAt } = cartQueueWatchRef.current;
         const nextJob = pendingJobId
           ? jobs.find(job => job.job_id === pendingJobId)
           : jobs
-            .filter(job => new Date(job.created_at).getTime() >= new Date(voiceOrderStartedAt).getTime() - 1000)
+            .filter(job => voiceOrderStartedAt && new Date(job.created_at).getTime() >= new Date(voiceOrderStartedAt).getTime() - 1000)
             .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime())[0];
         if (!nextJob) return;
 
         setState(current => ({ ...current, robotQueueJob: nextJob, voiceOrderStartedAt: null }));
-        if (isRobotQueueJobCompleted(nextJob)) openQrPaymentForRobotJob(nextJob);
+        if (isRobotQueueJobCompleted(nextJob)) openQrPaymentForRobotJobRef.current?.(nextJob);
       } catch {
         setApiError('로봇 작업 상태를 해석할 수 없습니다.');
       }
@@ -492,7 +519,7 @@ function KioskApp() {
       window.clearInterval(heartbeatTimer);
       socket.close();
     };
-  }, [mockPurchaseId, openQrPaymentForRobotJob, state.robotQueueJob?.job_id, state.screen, state.voiceOrderStartedAt]);
+  }, [mockPurchaseId, shouldWatchCartQueue]);
 
   const completeOrder = useCallback(async () => {
     const pendingPurchaseId = state.pendingPurchaseId;
@@ -506,7 +533,7 @@ function KioskApp() {
       const response = await submitPurchase({ customerName: '키오스크 고객', items: buildPurchaseItems() });
       const purchaseId = String(response.order_id);
       const purchaseRecord = {
-        ...buildPurchaseRecord(purchaseId),
+        ...buildPurchaseRecord(purchaseId, state.robotQueueJob),
         purchaseId,
         orderNumber: `A-${purchaseId}`,
         status: 'paid',
@@ -521,6 +548,7 @@ function KioskApp() {
         // The kiosk can complete without storing the receipt preview.
       }
 
+      openedQrJobIdRef.current = null;
       setState(current => ({
         ...current,
         screen: 'complete',
@@ -535,7 +563,7 @@ function KioskApp() {
     } finally {
       setIsSubmittingOrder(false);
     }
-  }, [buildPurchaseItems, buildPurchaseRecord, loadProductsFromApi, state.pendingPurchaseId]);
+  }, [buildPurchaseItems, buildPurchaseRecord, loadProductsFromApi, state.pendingPurchaseId, state.robotQueueJob]);
 
   useEffect(() => {
     if (mockPurchaseId || state.screen !== 'qrPayment' || !state.pendingPurchaseId) return undefined;
@@ -595,6 +623,7 @@ function KioskApp() {
 
   const resetOrder = () => {
     completingPurchaseRef.current = null;
+    openedQrJobIdRef.current = null;
     setApiError(null);
     setState(initialOrder);
   };
